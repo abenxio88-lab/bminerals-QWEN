@@ -124,19 +124,159 @@ try {
 }
 
 /**
+ * Maps legacy/non-standard MIME charset names (e.g. KS_C_5601-1987) to PHP mbstring-supported names.
+ */
+function normalizeMailCharsetName(string $rawCharset): string {
+    $cs = $rawCharset;
+    if (strpos($cs, ';') !== false) {
+        $cs = explode(';', $cs)[0];
+    }
+    $cs = strtoupper(trim($cs, " \t\n\r\0\x0B\"'"));
+    if ($cs === '') return 'UTF-8';
+
+    $aliases = [
+        'UTF8'             => 'UTF-8',
+        'UNICODE-1-1-UTF-8'=> 'UTF-8',
+        'ANSI_X3.4-1968'   => 'ASCII',
+        'US-ASCII'         => 'ASCII',
+        'LATIN1'           => 'ISO-8859-1',
+        'ISO8859-1'        => 'ISO-8859-1',
+        'ISO_8859-1'       => 'ISO-8859-1',
+        'ISO8859-15'       => 'ISO-8859-15',
+        'WIN-1250'         => 'Windows-1250',
+        'WIN-1251'         => 'Windows-1251',
+        'WIN-1252'         => 'Windows-1252',
+        'WIN-1254'         => 'Windows-1254',
+        'WIN-1256'         => 'Windows-1256',
+        'KS_C_5601-1987'   => 'UHC',
+        'KS_C_5601-1989'   => 'UHC',
+        'KSC_5601'         => 'UHC',
+        'KSC5601'          => 'UHC',
+        'KS_C_5601'        => 'UHC',
+        'WINDOWS-949'      => 'UHC',
+        'X-WINDOWS-949'    => 'UHC',
+        'MS949'            => 'UHC',
+        'CP949'            => 'CP949',
+        'GB2312'           => 'GB18030',
+        'GB_2312-80'       => 'GB18030',
+        'X-GBK'            => 'CP936',
+        'GBK'              => 'CP936',
+        'MS936'            => 'CP936',
+        'BIG5'             => 'BIG-5',
+        'CN-BIG5'          => 'BIG-5',
+        'CP950'            => 'BIG-5',
+        'SHIFT_JIS'        => 'SJIS-win',
+        'SHIFT-JIS'        => 'SJIS-win',
+        'X-SJIS'           => 'SJIS-win',
+        'MS932'            => 'SJIS-win',
+        'WINDOWS-31J'      => 'SJIS-win',
+        'CP932'            => 'SJIS-win',
+    ];
+
+    return $aliases[$cs] ?? $cs;
+}
+
+/**
+ * Checks whether PHP mbstring recognizes the given encoding (including aliases) without throwing ValueError.
+ */
+function isMbEncodingSupported(string $encoding): bool {
+    static $supportedMap = null;
+    if ($supportedMap === null) {
+        $supportedMap = [];
+        if (function_exists('mb_list_encodings')) {
+            foreach (mb_list_encodings() as $enc) {
+                $supportedMap[strtoupper($enc)] = true;
+                if (function_exists('mb_encoding_aliases')) {
+                    try {
+                        foreach (@mb_encoding_aliases($enc) as $alias) {
+                            $supportedMap[strtoupper($alias)] = true;
+                        }
+                    } catch (Throwable $e) {
+                        // Ignore encoding without aliases
+                    }
+                }
+            }
+        }
+    }
+    return isset($supportedMap[strtoupper($encoding)]);
+}
+
+/**
+ * Safely converts an arbitrary email payload from a declared MIME charset to valid UTF-8.
+ */
+function convertEmailTextToUtf8(string $text, string $declaredCharset): string {
+    if ($text === '') return '';
+    $charset = normalizeMailCharsetName($declaredCharset);
+    if ($charset === '' || strtoupper($charset) === 'UTF-8') {
+        return bmSanitizeUtf8($text);
+    }
+
+    if (function_exists('mb_convert_encoding')) {
+        if (isMbEncodingSupported($charset)) {
+            try {
+                $converted = @mb_convert_encoding($text, 'UTF-8', $charset);
+                if (is_string($converted) && $converted !== '') {
+                    return bmSanitizeUtf8($converted);
+                }
+            } catch (Throwable $e) {
+                // Fall through to iconv / auto-detect fallback
+            }
+        }
+    }
+
+    if (function_exists('iconv')) {
+        $converted = @iconv($charset, 'UTF-8//IGNORE', $text);
+        if (is_string($converted) && $converted !== '') {
+            return bmSanitizeUtf8($converted);
+        }
+    }
+
+    if (function_exists('mb_detect_encoding') && function_exists('mb_convert_encoding')) {
+        try {
+            $detected = @mb_detect_encoding($text, ['UTF-8', 'Windows-1252', 'ISO-8859-1', 'UHC', 'EUC-KR', 'GB18030', 'BIG-5', 'SJIS-win'], true);
+            if ($detected && strtoupper($detected) !== 'UTF-8') {
+                $converted = @mb_convert_encoding($text, 'UTF-8', $detected);
+                if (is_string($converted) && $converted !== '') {
+                    return bmSanitizeUtf8($converted);
+                }
+            }
+        } catch (Throwable $e) {
+            // Fall through to UTF-8 sanitizer
+        }
+    }
+
+    return bmSanitizeUtf8($text);
+}
+
+/**
  * Decodes MIME-encoded email headers safely to UTF-8.
  */
 function decodeMimeHeaderText($value) {
     $raw = (string)$value;
     if ($raw === '') return '';
+
+    // Normalize legacy encoded-word charset tags (e.g. =?ks_c_5601-1987?B?...?=) so iconv/mbstring decode them properly
+    $normalized = preg_replace_callback('/=\?([^?]+)\?/i', function ($m) {
+        $mapped = normalizeMailCharsetName($m[1]);
+        if (strtoupper($mapped) === 'UHC') $mapped = 'CP949';
+        return '=?' . $mapped . '?';
+    }, $raw);
+    if (!is_string($normalized) || $normalized === '') {
+        $normalized = $raw;
+    }
+
     if (function_exists('iconv_mime_decode')) {
-        $decoded = @iconv_mime_decode($raw, ICONV_MIME_DECODE_CONTINUE_ON_ERROR, 'UTF-8');
-        if ($decoded !== false) return trim($decoded);
+        $decoded = @iconv_mime_decode($normalized, ICONV_MIME_DECODE_CONTINUE_ON_ERROR, 'UTF-8');
+        if ($decoded !== false) return trim(bmSanitizeUtf8($decoded));
     }
     if (function_exists('mb_decode_mimeheader')) {
-        return trim((string)@mb_decode_mimeheader($raw));
+        try {
+            return trim(bmSanitizeUtf8((string)@mb_decode_mimeheader($normalized)));
+        } catch (Throwable $e) {
+            // Fall back to imap_utf8 below
+        }
     }
-    return trim((string)imap_utf8($raw));
+    return trim(bmSanitizeUtf8((string)@imap_utf8($normalized)));
 }
 
 /**
@@ -154,15 +294,11 @@ function decodeImapPartPayload($raw, $encoding, $params = []) {
     $charset = 'UTF-8';
     foreach ($params as $p) {
         if (isset($p->attribute) && strtolower($p->attribute) === 'charset' && !empty($p->value)) {
-            $charset = strtoupper(trim($p->value));
+            $charset = (string)$p->value;
             break;
         }
     }
-    if ($charset !== '' && $charset !== 'UTF-8' && $charset !== 'UTF8' && function_exists('mb_convert_encoding')) {
-        $converted = @mb_convert_encoding($text, 'UTF-8', $charset);
-        if ($converted !== false) $text = $converted;
-    }
-    return $text;
+    return convertEmailTextToUtf8($text, $charset);
 }
 
 // Hostinger Mail Settings (supports both sales@ and info@ mailboxes)
