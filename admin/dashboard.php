@@ -1697,7 +1697,16 @@ function getBallInCourtStatus($row) {
 
       try {
         const res = await fetch(silent ? 'mail-sync.php?action=sync' : 'mail-sync.php?action=sync&manual=1');
-        const data = await res.json();
+        const rawText = await res.text();
+        let data = null;
+        try {
+          data = rawText ? JSON.parse(rawText) : null;
+        } catch (parseErr) {
+          throw new Error(`Invalid server response (HTTP ${res.status}): ${rawText ? rawText.slice(0, 120) : 'empty body'}`);
+        }
+        if (!data || typeof data !== 'object') {
+          throw new Error(`Empty response from mail sync service (HTTP ${res.status})`);
+        }
 
         const syncedTotal = Number(data.synced_count ?? ((data.synced_inbound || 0) + (data.synced_sent || 0)));
 

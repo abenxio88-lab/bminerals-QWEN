@@ -7,6 +7,72 @@
  */
 
 header('Content-Type: application/json; charset=utf-8');
+ob_start();
+@set_time_limit(120);
+
+$bmSyncResponded = false;
+function bmSyncSendJson(array $payload, int $statusCode = 200): void {
+    global $bmSyncResponded;
+    $bmSyncResponded = true;
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    if (!headers_sent()) {
+        http_response_code($statusCode);
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+    if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $json = json_encode($payload, $flags);
+    if ($json === false) {
+        $json = json_encode([
+            'success' => false,
+            'error'   => 'Failed to encode mail sync response: ' . json_last_error_msg(),
+        ]);
+    }
+    echo $json;
+    exit;
+}
+
+register_shutdown_function(function () {
+    global $bmSyncResponded;
+    if ($bmSyncResponded) {
+        return;
+    }
+    $err = error_get_last();
+    $fatalTypes = [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR];
+    if ($err && in_array($err['type'], $fatalTypes, true)) {
+        bmSyncSendJson([
+            'success' => false,
+            'error'   => 'Mail sync fatal error: ' . $err['message'] . ' (line ' . $err['line'] . ')',
+        ], 500);
+    }
+    $leftover = '';
+    while (ob_get_level() > 0) {
+        $leftover .= (string)ob_get_clean();
+    }
+    if (trim($leftover) === '') {
+        bmSyncSendJson([
+            'success' => false,
+            'error'   => 'Mail sync terminated unexpectedly without output.',
+        ], 500);
+    }
+});
+
+function bmSanitizeUtf8(string $text): string {
+    if ($text === '') return '';
+    if (function_exists('mb_convert_encoding')) {
+        $text = @mb_convert_encoding($text, 'UTF-8', 'UTF-8');
+    }
+    if (function_exists('iconv')) {
+        $clean = @iconv('UTF-8', 'UTF-8//IGNORE', (string)$text);
+        if ($clean !== false) $text = $clean;
+    }
+    return (string)$text;
+}
+
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/flag-helper.php';
 require_once __DIR__ . '/auth.php';
@@ -31,19 +97,30 @@ if (function_exists('imap_timeout')) {
 
 $pdo = getDB();
 if (!$pdo) {
-    echo json_encode(['success' => false, 'error' => 'Database connection unavailable.']);
-    exit;
+    bmSyncSendJson(['success' => false, 'error' => 'Database connection unavailable.']);
 }
 
 // Check if PHP IMAP extension is installed
 if (!function_exists('imap_open')) {
-    echo json_encode([
+    bmSyncSendJson([
         'success' => false,
         'warning' => 'PHP IMAP extension is not enabled in local PHP. On Hostinger production, IMAP extension is enabled.',
         'synced_count' => 0,
         'info' => 'Configure PHP imap extension locally or sync directly from production Hostinger.'
     ]);
-    exit;
+}
+
+// Ensure email_messages body_text/body_html can hold >64KB HTML emails without SQLSTATE[22001] truncation errors
+try {
+    $colCheck = $pdo->query("SHOW COLUMNS FROM `email_messages` WHERE Field IN ('body_text','body_html')")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($colCheck as $col) {
+        if (strtolower((string)($col['Type'] ?? '')) === 'text') {
+            $field = $col['Field'];
+            $pdo->exec("ALTER TABLE `email_messages` MODIFY COLUMN `{$field}` MEDIUMTEXT NULL");
+        }
+    }
+} catch (Throwable $e) {
+    // Non-fatal: continue sync even if ALTER is skipped
 }
 
 /**
@@ -97,14 +174,13 @@ $activeBoxes = array_values(array_filter($allMailboxes, function ($box) {
 }));
 
 if (empty($activeBoxes)) {
-    echo json_encode([
+    bmSyncSendJson([
         'success' => true,
         'synced_count' => 0,
         'synced_inbound' => 0,
         'synced_sent' => 0,
         'message' => 'Hostinger email password not yet saved. Configure MAIL_IMAP_PASS / INFO_MAIL_PASS secrets or Mail Settings.'
     ]);
-    exit;
 }
 
 $syncedInbound = 0;
@@ -149,7 +225,7 @@ $autoCooldownFile = sys_get_temp_dir() . '/bm_imap_last_auto_sync.json';
 if (!$isManual && is_file($autoCooldownFile)) {
     $cdData = @json_decode((string)@file_get_contents($autoCooldownFile), true);
     if (is_array($cdData) && !empty($cdData['ts']) && (time() - (int)$cdData['ts']) < 120) {
-        echo json_encode([
+        bmSyncSendJson([
             'success'          => true,
             'skipped_cooldown' => true,
             'synced_count'     => 0,
@@ -158,7 +234,6 @@ if (!$isManual && is_file($autoCooldownFile)) {
             'warnings'         => [],
             'message'          => 'Mailboxes recently synced.',
         ]);
-        exit;
     }
 }
 @file_put_contents($autoCooldownFile, json_encode(['ts' => time()]));
@@ -195,6 +270,7 @@ function clearImapBackoffState($mailUser) {
     if (is_file($file)) @unlink($file);
 }
 
+try {
 foreach ($activeBoxes as $box) {
     $mailUser = $box['user'];
     $mailPass = $box['pass'];
@@ -233,9 +309,13 @@ foreach ($activeBoxes as $box) {
 
     $recentEmails = @imap_search($inboxStream, 'SINCE "' . $sinceDate . '"');
     if ($recentEmails) {
-        // Process oldest -> newest so DB auto-increment IDs stay aligned with chronological arrival
+        // Process oldest -> newest so DB auto-increment IDs stay aligned with chronological arrival; cap to latest 40 to prevent gateway timeouts
         sort($recentEmails, SORT_NUMERIC);
+        if (count($recentEmails) > 40) {
+            $recentEmails = array_slice($recentEmails, -40);
+        }
         foreach ($recentEmails as $emailNumber) {
+            try {
             $overview = @imap_fetch_overview($inboxStream, $emailNumber, 0);
             $header   = @imap_headerinfo($inboxStream, $emailNumber);
             if (empty($header->from[0]->mailbox) || empty($header->from[0]->host)) {
@@ -247,43 +327,46 @@ foreach ($activeBoxes as $box) {
                 continue;
             }
 
-            $fromName  = !empty($header->from[0]->personal) ? decodeMimeHeaderText($header->from[0]->personal) : $header->from[0]->mailbox;
-            $subject   = !empty($overview[0]->subject) ? decodeMimeHeaderText($overview[0]->subject) : 'Inbound Inquiry';
+            $fromName  = bmSanitizeUtf8(!empty($header->from[0]->personal) ? decodeMimeHeaderText($header->from[0]->personal) : $header->from[0]->mailbox);
+            $subject   = bmSanitizeUtf8(!empty($overview[0]->subject) ? decodeMimeHeaderText($overview[0]->subject) : 'Inbound Inquiry');
+            $subjectDb = function_exists('mb_substr') ? mb_substr($subject, 0, 250, 'UTF-8') : substr($subject, 0, 250);
             $msgId     = !empty($header->message_id) ? trim($header->message_id) : ('<msg-' . md5($mailUser . '|' . $fromEmail . '|' . $subject . '|' . ($overview[0]->date ?? $emailNumber)) . '>');
 
-            // Strict deduplication across both inquiries and email_messages (with HTML/attachment backfill for legacy rows)
+            // Strict deduplication across both inquiries and email_messages (with HTML/attachment backfill only when actually missing body or unresolved CIDs)
             $chkInq = $pdo->prepare("SELECT id, message FROM inquiries WHERE email_message_id = ?");
             $chkInq->execute([$msgId]);
             $existingInqRow = $chkInq->fetch(PDO::FETCH_ASSOC);
-            $chkMsg = $pdo->prepare("SELECT id, body_html, attachments FROM email_messages WHERE message_id = ?");
+            $chkMsg = $pdo->prepare("SELECT id, body_text, body_html, attachments FROM email_messages WHERE message_id = ?");
             $chkMsg->execute([$msgId]);
             $existingMsgRow = $chkMsg->fetch(PDO::FETCH_ASSOC);
 
             if ($existingInqRow || $existingMsgRow) {
-                $needsHtmlBackfill = $existingMsgRow && (trim((string)($existingMsgRow['body_html'] ?? '')) === '' || empty($existingMsgRow['attachments']));
+                $existingBodyText = trim((string)($existingMsgRow['body_text'] ?? ''));
+                $existingBodyHtml = trim((string)($existingMsgRow['body_html'] ?? ''));
+                $needsHtmlBackfill = $existingMsgRow && ($existingBodyText === '' || ($existingBodyHtml === '' && strpos($existingBodyText, '[cid:') !== false));
                 if ($needsHtmlBackfill) {
                     $parts = extractImapMessageParts($inboxStream, $emailNumber, true);
-                    $cleanBody = $parts['body_text'] !== '' ? $parts['body_text'] : '(No plain-text message body)';
+                    $cleanBody = bmSanitizeUtf8($parts['body_text'] !== '' ? $parts['body_text'] : '(No plain-text message body)');
                     $attJson   = !empty($existingMsgRow['attachments'])
                         ? $existingMsgRow['attachments']
                         : encodeAttachmentsMeta($parts['attachments']);
-                    $newHtml   = trim((string)($existingMsgRow['body_html'] ?? '')) !== ''
+                    $newHtml   = $existingBodyHtml !== ''
                         ? $existingMsgRow['body_html']
-                        : $parts['body_html'];
+                        : ($parts['body_html'] !== null ? bmSanitizeUtf8($parts['body_html']) : null);
 
                     $updMsg = $pdo->prepare("UPDATE email_messages SET body_text = ?, body_html = ?, attachments = ? WHERE id = ?");
                     $updMsg->execute([$cleanBody, $newHtml, $attJson, (int)$existingMsgRow['id']]);
                 }
                 if ($existingInqRow && strpos((string)($existingInqRow['message'] ?? ''), '[cid:') !== false) {
-                    $cleanedLeadMsg = cleanEmailPlainText($existingInqRow['message']);
+                    $cleanedLeadMsg = bmSanitizeUtf8(cleanEmailPlainText($existingInqRow['message']));
                     $pdo->prepare("UPDATE inquiries SET message = ? WHERE id = ?")->execute([$cleanedLeadMsg, (int)$existingInqRow['id']]);
                 }
                 continue;
             }
 
             $parts     = extractImapMessageParts($inboxStream, $emailNumber, true);
-            $cleanBody = $parts['body_text'] !== '' ? $parts['body_text'] : '(No plain-text message body)';
-            $bodyHtml  = $parts['body_html'];
+            $cleanBody = bmSanitizeUtf8($parts['body_text'] !== '' ? $parts['body_text'] : '(No plain-text message body)');
+            $bodyHtml  = $parts['body_html'] !== null ? bmSanitizeUtf8($parts['body_html']) : null;
             $attJson   = encodeAttachmentsMeta($parts['attachments']);
 
             // Detect mineral
@@ -296,9 +379,10 @@ foreach ($activeBoxes as $box) {
                 }
             }
 
-            $fullMessage = "Subject: " . $subject . "\n\n" . $cleanBody;
+            $fullMessage = bmSanitizeUtf8("Subject: " . $subject . "\n\n" . $cleanBody);
             $detectedCountry = detectCountryName('', $fromEmail, '', $fromName, $fullMessage);
-            $receivedAt = !empty($header->date) ? date('Y-m-d H:i:s', strtotime($header->date)) : date('Y-m-d H:i:s');
+            $parsedTs = !empty($header->date) ? strtotime($header->date) : false;
+            $receivedAt = date('Y-m-d H:i:s', ($parsedTs !== false && $parsedTs > 0) ? $parsedTs : time());
 
             // Thread into existing buyer inquiry if email already exists, else create new inquiry
             $existStmt = $pdo->prepare("SELECT id FROM inquiries WHERE LOWER(email) = ? ORDER BY id DESC LIMIT 1");
@@ -307,7 +391,7 @@ foreach ($activeBoxes as $box) {
 
             if ($existingLead) {
                 $inquiryId = (int)$existingLead['id'];
-                $note = "[" . date('M d, Y H:i', strtotime($receivedAt)) . "] Inbound reply received in " . $mailUser . "\nSubject: " . $subject . "\n-------------------\n";
+                $note = "[" . date('M d, Y H:i', strtotime($receivedAt)) . "] Inbound reply received in " . $mailUser . "\nSubject: " . $subjectDb . "\n-------------------\n";
                 $upLead = $pdo->prepare("UPDATE inquiries SET internal_notes = CONCAT(?, COALESCE(internal_notes, '')) WHERE id = ?");
                 $upLead->execute([$note, $inquiryId]);
             } else {
@@ -322,14 +406,14 @@ foreach ($activeBoxes as $box) {
             $emStmt = $pdo->prepare("INSERT INTO email_messages
                 (inquiry_id, direction, from_email, to_email, subject, body_text, body_html, attachments, status, message_id, sent_at)
                 VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, 'Received', ?, ?)");
-            $emStmt->execute([$inquiryId, $fromEmail, $mailUser, substr($subject, 0, 250), $cleanBody, $bodyHtml, $attJson, $msgId, $receivedAt]);
+            $emStmt->execute([$inquiryId, $fromEmail, $mailUser, $subjectDb, $cleanBody, $bodyHtml, $attJson, $msgId, $receivedAt]);
 
             logAdminNotification(
                 $pdo,
                 'info',
                 'inbound_email',
                 "New Email in {$mailUser}",
-                "{$fromName} ({$fromEmail}) — {$subject}",
+                "{$fromName} ({$fromEmail}) — {$subjectDb}",
                 $inquiryId,
                 'dashboard.php',
                 0,
@@ -337,6 +421,9 @@ foreach ($activeBoxes as $box) {
             );
 
             $syncedInbound++;
+            } catch (Throwable $msgErr) {
+                $warnings[] = $mailUser . ' (msg #' . $emailNumber . '): ' . $msgErr->getMessage();
+            }
         }
     }
 
@@ -360,14 +447,20 @@ foreach ($activeBoxes as $box) {
 
         if ($recentSent) {
             sort($recentSent, SORT_NUMERIC);
+            if (count($recentSent) > 40) {
+                $recentSent = array_slice($recentSent, -40);
+            }
             foreach ($recentSent as $sentMsgNo) {
+                try {
                 $header = @imap_headerinfo($sentStream, $sentMsgNo);
                 if (empty($header->to[0]->mailbox) || empty($header->to[0]->host)) continue;
 
                 $toEmail = strtolower(trim($header->to[0]->mailbox . '@' . $header->to[0]->host));
                 $msgId   = !empty($header->message_id) ? trim($header->message_id) : ('<sent-' . md5($mailUser . '|' . $toEmail . '|' . ($header->date ?? $sentMsgNo)) . '>');
-                $subject = !empty($header->subject) ? decodeMimeHeaderText($header->subject) : 'Export Reply';
-                $sentTs  = !empty($header->date) ? strtotime($header->date) : time();
+                $subject = bmSanitizeUtf8(!empty($header->subject) ? decodeMimeHeaderText($header->subject) : 'Export Reply');
+                $subjectDb = function_exists('mb_substr') ? mb_substr($subject, 0, 250, 'UTF-8') : substr($subject, 0, 250);
+                $parsedSentTs = !empty($header->date) ? strtotime($header->date) : false;
+                $sentTs  = ($parsedSentTs !== false && $parsedSentTs > 0) ? $parsedSentTs : time();
                 $sentDate = date('M d, Y H:i', $sentTs);
                 $sentAtSql = date('Y-m-d H:i:s', $sentTs);
 
@@ -377,12 +470,12 @@ foreach ($activeBoxes as $box) {
                 $inquiry = $matchStmt->fetch(PDO::FETCH_ASSOC);
 
                 if ($inquiry) {
-                    $chkMsg = $pdo->prepare("SELECT id, body_html, attachments FROM email_messages WHERE message_id = ?");
+                    $chkMsg = $pdo->prepare("SELECT id, body_text, body_html, attachments FROM email_messages WHERE message_id = ?");
                     $chkMsg->execute([$msgId]);
                     $existingSentRow = $chkMsg->fetch(PDO::FETCH_ASSOC);
 
                     if ($inquiry['status'] === 'New') {
-                        $note = "[" . $sentDate . "] Replied via Hostinger Webmail (" . $mailUser . ") to " . $toEmail . "\nSubject: " . $subject . "\n-------------------\n";
+                        $note = "[" . $sentDate . "] Replied via Hostinger Webmail (" . $mailUser . ") to " . $toEmail . "\nSubject: " . $subjectDb . "\n-------------------\n";
                         $up = $pdo->prepare("UPDATE inquiries SET status = 'Contacted', internal_notes = CONCAT(?, COALESCE(internal_notes, '')) WHERE id = ?");
                         $up->execute([$note, $inquiry['id']]);
                         $syncedSent++;
@@ -397,21 +490,29 @@ foreach ($activeBoxes as $box) {
                             $inquiry['id'],
                             $mailUser,
                             $toEmail,
-                            substr($subject, 0, 250),
-                            $sentParts['body_text'],
-                            $sentParts['body_html'],
+                            $subjectDb,
+                            bmSanitizeUtf8($sentParts['body_text']),
+                            $sentParts['body_html'] !== null ? bmSanitizeUtf8($sentParts['body_html']) : null,
                             encodeAttachmentsMeta($sentParts['attachments']),
                             $msgId,
                             $sentAtSql
                         ]);
-                    } elseif (trim((string)($existingSentRow['body_html'] ?? '')) === '') {
+                    } elseif (trim((string)($existingSentRow['body_text'] ?? '')) === '' && trim((string)($existingSentRow['body_html'] ?? '')) === '') {
                         $sentParts = extractImapMessageParts($sentStream, $sentMsgNo, true);
                         $attJson   = !empty($existingSentRow['attachments'])
                             ? $existingSentRow['attachments']
                             : encodeAttachmentsMeta($sentParts['attachments']);
                         $pdo->prepare("UPDATE email_messages SET body_text = ?, body_html = ?, attachments = ? WHERE id = ?")
-                            ->execute([$sentParts['body_text'], $sentParts['body_html'], $attJson, (int)$existingSentRow['id']]);
+                            ->execute([
+                                bmSanitizeUtf8($sentParts['body_text']),
+                                $sentParts['body_html'] !== null ? bmSanitizeUtf8($sentParts['body_html']) : null,
+                                $attJson,
+                                (int)$existingSentRow['id']
+                            ]);
                     }
+                }
+                } catch (Throwable $sentErr) {
+                    $warnings[] = $mailUser . ' (sent #' . $sentMsgNo . '): ' . $sentErr->getMessage();
                 }
             }
         }
@@ -421,9 +522,15 @@ foreach ($activeBoxes as $box) {
     if (function_exists('imap_errors')) @imap_errors();
     if (function_exists('imap_alerts')) @imap_alerts();
 }
+} catch (Throwable $e) {
+    bmSyncSendJson([
+        'success' => false,
+        'error'   => 'Mail sync exception: ' . $e->getMessage(),
+    ], 500);
+}
 
 $totalSynced = $syncedInbound + $syncedSent;
-echo json_encode([
+bmSyncSendJson([
     'success' => true,
     'synced_count' => $totalSynced,
     'synced_inbound' => $syncedInbound,
